@@ -50,8 +50,28 @@ func (m *mockStorage) GetAllChunks() ([]storage.Chunk, error) {
 func (m *mockStorage) SearchByKeyword(query string, limit int) ([]storage.Chunk, error) {
 	return m.chunks, nil
 }
-func (m *mockStorage) CountOrphanChunks() (int, error)                    { return 0, nil }
-func (m *mockStorage) DeleteOrphanChunks() (int64, error)                 { return 0, nil }
+func (m *mockStorage) CountOrphanChunks() (int, error)    { return 0, nil }
+func (m *mockStorage) DeleteOrphanChunks() (int64, error) { return 0, nil }
+func (m *mockStorage) CountChunks() (int, error)          { return len(m.chunks), nil }
+func (m *mockStorage) CountChunksByDocument(docID string) (int, error) {
+	n := 0
+	for _, c := range m.chunks {
+		if c.DocumentID == docID {
+			n++
+		}
+	}
+	return n, nil
+}
+func (m *mockStorage) AvgChunkTextLength() (float64, error) {
+	if len(m.chunks) == 0 {
+		return 0, nil
+	}
+	total := 0
+	for _, c := range m.chunks {
+		total += len(c.Text)
+	}
+	return float64(total) / float64(len(m.chunks)), nil
+}
 func (m *mockStorage) CreateWikiIndex(idx *storage.WikiIndex) error       { return nil }
 func (m *mockStorage) GetWikiIndex(id string) (*storage.WikiIndex, error) { return nil, nil }
 func (m *mockStorage) ListWikiIndexes() ([]storage.WikiIndex, error)      { return nil, nil }

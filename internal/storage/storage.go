@@ -6,9 +6,13 @@ import (
 
 // Document represents a document in the storage.
 type Document struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// FilePath is where the document was imported from; it is not necessarily
+	// where the copy lives. StoragePath is that copy (inside the store), so
+	// the original can be moved or deleted without breaking the index.
 	FilePath    string    `json:"file_path"`
+	StoragePath string    `json:"storage_path,omitempty"`
 	DocType     string    `json:"doc_type"`
 	ContentType string    `json:"content_type"`
 	Status      string    `json:"status"`
@@ -19,12 +23,16 @@ type Document struct {
 
 // Chunk represents a text chunk in the storage.
 type Chunk struct {
-	ID         string    `json:"id"`
-	DocumentID string    `json:"document_id"`
-	Text       string    `json:"text"`
-	Index      int       `json:"index"`
-	Embedding  []float32 `json:"embedding,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID         string `json:"id"`
+	DocumentID string `json:"document_id"`
+	Text       string `json:"text"`
+	Index      int    `json:"index"`
+	// Page and Section locate the chunk inside the source document. They are
+	// best-effort: 0 and "" mean "unknown" (plain text has no pages).
+	Page      int       `json:"page,omitempty"`
+	Section   string    `json:"section,omitempty"`
+	Embedding []float32 `json:"embedding,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // SearchResult represents a search result.
@@ -85,6 +93,13 @@ type Storage interface {
 	GetChunksByDocument(docID string) ([]Chunk, error)
 	GetAllChunks() ([]Chunk, error)
 	SearchByKeyword(query string, limit int) ([]Chunk, error)
+
+	// Corpus statistics. These are cheap COUNT/AVG queries for callers that
+	// report on the store (dashboards, health checks) without loading every
+	// chunk — GetAllChunks carries the embeddings, so it is not a substitute.
+	CountChunks() (int, error)
+	CountChunksByDocument(docID string) (int, error)
+	AvgChunkTextLength() (float64, error)
 
 	// Orphan chunk maintenance. A chunk is an orphan when its document no
 	// longer exists — data left behind by deletes issued before cascade

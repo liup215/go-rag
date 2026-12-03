@@ -364,8 +364,45 @@ go-rag/
 │   ├── parser/          # File parsers
 │   ├── retriever/       # Hybrid search + BM25 + RRF + Reranking
 │   └── storage/         # SQLite storage
+├── pkg/rag/             # Public API for embedding go-rag in another program
 └── pkg/config/          # Configuration management
 ```
+
+## Use as a Go library
+
+`pkg/rag` is the stable public surface: storage, embedding and retrieval, with
+the same semantics the CLI uses. It is a façade of type aliases, so the types
+are the real ones (no conversion), while the internal packages stay free to be
+reorganised.
+
+```go
+import "github.com/liup215/go-rag/pkg/rag"
+
+store, err := rag.NewStorage("/path/to/kb.sqlite")
+if err != nil {
+	return err
+}
+defer store.Close()
+
+// A nil embedder means BM25-only keyword search.
+emb := rag.NewOpenAIEmbedder(apiKey, baseURL, model)
+r := rag.NewRetriever(store, emb)
+
+hits, err := r.Search(ctx, rag.SearchOptions{Query: "mitosis", TopK: 5})
+for _, hit := range hits {
+	fmt.Println(hit.Score, hit.Chunk.Text)
+}
+```
+
+Documents carry `FilePath` (where they were imported from) and `StoragePath`
+(the copy inside the store); chunks carry `Page`/`Section` when the source has
+them. `Storage` also exposes corpus statistics (`CountChunks`,
+`CountChunksByDocument`, `AvgChunkTextLength`) so a caller can report on the
+store without loading every embedding.
+
+When updating go-rag for a program that embeds it, treat `pkg/rag` as the
+compatibility boundary: adding internal fields and methods is free, but changing
+a signature there needs a version bump on your side too.
 
 ## How it works
 

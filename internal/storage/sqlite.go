@@ -124,6 +124,7 @@ func createTables(db *sql.DB) error {
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
 			file_path TEXT NOT NULL,
+			storage_path TEXT DEFAULT '',
 			doc_type TEXT NOT NULL,
 			content_type TEXT,
 			status TEXT NOT NULL,
@@ -137,6 +138,8 @@ func createTables(db *sql.DB) error {
 			document_id TEXT NOT NULL,
 			text TEXT NOT NULL,
 			chunk_index INTEGER NOT NULL,
+			page INTEGER DEFAULT 0,
+			section TEXT DEFAULT '',
 			embedding BLOB,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
@@ -167,7 +170,117 @@ func createTables(db *sql.DB) error {
 			return fmt.Errorf("failed to create table: %w", err)
 		}
 	}
+
+	// Databases created by older versions only have the columns that existed
+	// then; CREATE TABLE IF NOT EXISTS does not retrofit them.
+	if err := migrateColumns(db); err != nil {
+		return err
+	}
+	// Repair rows written back when the display name could carry a path.
+	if err := repairDocumentNames(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateColumns adds columns introduced after the first release. SQLite has
+// no "ADD COLUMN IF NOT EXISTS", so a duplicate-column error means "already
+// applied" and is not a failure.
+func migrateColumns(db *sql.DB) error {
+	// The DEFAULT '' matters: SQLite fills rows that already exist with the
+	// column default, and a NULL would fail Scan into a plain string.
+	stmts := []string{
+		`ALTER TABLE documents ADD COLUMN storage_path TEXT DEFAULT ''`,
+		`ALTER TABLE chunks ADD COLUMN page INTEGER DEFAULT 0`,
+		`ALTER TABLE chunks ADD COLUMN section TEXT DEFAULT ''`,
+	}
+	added := false
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "duplicate column") || strings.Contains(msg, "already exists") {
+				continue
+			}
+			return fmt.Errorf("failed to migrate schema: %w", err)
+		}
+		added = true
+	}
+
+	// The documents table is small, so it is normalised on every open: a column
+	// added without a default (or a hand-written row) can leave NULLs behind,
+	// and every reader scans these columns into plain strings.
+	docNormalisers := []string{
+		`UPDATE documents SET storage_path = '' WHERE storage_path IS NULL`,
+		`UPDATE documents SET content_type = '' WHERE content_type IS NULL`,
+		`UPDATE documents SET error = '' WHERE error IS NULL`,
+	}
+	for _, stmt := range docNormalisers {
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("failed to normalise document columns: %w", err)
+		}
+	}
+
+	// The chunks table can hold millions of rows, so it is only swept when a
+	// column was just added — that is the only way those NULLs appear.
+	if added {
+		chunkNormalisers := []string{
+			`UPDATE chunks SET section = '' WHERE section IS NULL`,
+			`UPDATE chunks SET page = 0 WHERE page IS NULL`,
+		}
+		for _, stmt := range chunkNormalisers {
+			if _, err := db.Exec(stmt); err != nil {
+				return fmt.Errorf("failed to normalise chunk columns: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// repairDocumentNames trims display names that were stored as a path.
+//
+// The name is a label the user reads; file_path keeps the location. The CLI
+// has always stored filepath.Base(name), but any embedder that passed a path
+// as the name left rows reading "C:\\Users\\...\\Chapter 1.pdf" in listings.
+// Runs on every open and is a no-op when no row is path-shaped.
+func repairDocumentNames(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, name FROM documents WHERE name LIKE '%/%' OR name LIKE '%\%' ESCAPE '!'`)
+	if err != nil {
+		return fmt.Errorf("failed to scan document names: %w", err)
+	}
+	type fix struct{ id, name string }
+	var fixes []fix
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan document name: %w", err)
+		}
+		if base := pathBase(name); base != "" && base != name {
+			fixes = append(fixes, fix{id: id, name: base})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("failed to read document names: %w", err)
+	}
+	rows.Close()
+
+	for _, f := range fixes {
+		if _, err := db.Exec(`UPDATE documents SET name = ? WHERE id = ?`, f.name, f.id); err != nil {
+			return fmt.Errorf("failed to repair document name %s: %w", f.id, err)
+		}
+	}
+	return nil
+}
+
+// pathBase returns the last segment of a path, accepting both separator styles
+// so a path recorded on one platform reads correctly on another.
+func pathBase(p string) string {
+	trimmed := strings.TrimRight(p, `/\`)
+	if i := strings.LastIndexAny(trimmed, `/\`); i >= 0 {
+		return trimmed[i+1:]
+	}
+	return trimmed
 }
 
 // Close shuts down the write worker and closes the database connection.
@@ -220,9 +333,9 @@ func (s *SQLiteStorage) execWriteOp(op *writeOp) error {
 	case opCreateDocument:
 		doc := op.payload.(*Document)
 		_, err := s.db.Exec(`
-			INSERT INTO documents (id, name, file_path, doc_type, content_type, status, error, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			doc.ID, doc.Name, doc.FilePath, doc.DocType, doc.ContentType, doc.Status, doc.Error, doc.CreatedAt, doc.UpdatedAt,
+			INSERT INTO documents (id, name, file_path, storage_path, doc_type, content_type, status, error, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			doc.ID, doc.Name, doc.FilePath, doc.StoragePath, doc.DocType, doc.ContentType, doc.Status, doc.Error, doc.CreatedAt, doc.UpdatedAt,
 		)
 		return err
 
@@ -258,9 +371,9 @@ func (s *SQLiteStorage) execWriteOp(op *writeOp) error {
 			emb = float32sToBytes(chunk.Embedding)
 		}
 		_, err := s.db.Exec(`
-			INSERT INTO chunks (id, document_id, text, chunk_index, embedding, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)`,
-			chunk.ID, chunk.DocumentID, chunk.Text, chunk.Index, emb, chunk.CreatedAt,
+			INSERT INTO chunks (id, document_id, text, chunk_index, page, section, embedding, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			chunk.ID, chunk.DocumentID, chunk.Text, chunk.Index, chunk.Page, chunk.Section, emb, chunk.CreatedAt,
 		)
 		return err
 
@@ -277,8 +390,8 @@ func (s *SQLiteStorage) execWriteOp(op *writeOp) error {
 			defer tx.Rollback()
 
 			stmt, err := tx.Prepare(`
-				INSERT INTO chunks (id, document_id, text, chunk_index, embedding, created_at)
-				VALUES (?, ?, ?, ?, ?, ?)`)
+				INSERT INTO chunks (id, document_id, text, chunk_index, page, section, embedding, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 			if err != nil {
 				return err
 			}
@@ -295,7 +408,7 @@ func (s *SQLiteStorage) execWriteOp(op *writeOp) error {
 					emb = float32sToBytes(chunk.Embedding)
 				}
 
-				if _, err := stmt.Exec(chunk.ID, chunk.DocumentID, chunk.Text, chunk.Index, emb, now); err != nil {
+				if _, err := stmt.Exec(chunk.ID, chunk.DocumentID, chunk.Text, chunk.Index, chunk.Page, chunk.Section, emb, now); err != nil {
 					return err
 				}
 			}
@@ -386,11 +499,11 @@ func (s *SQLiteStorage) UpdateDocumentStatus(id, status, errMsg string) error {
 // GetDocument retrieves a document by ID
 func (s *SQLiteStorage) GetDocument(id string) (*Document, error) {
 	row := s.db.QueryRow(`
-		SELECT id, name, file_path, doc_type, content_type, status, error, created_at, updated_at
+		SELECT id, name, file_path, storage_path, doc_type, content_type, status, error, created_at, updated_at
 		FROM documents WHERE id = ?`, id)
 
 	var doc Document
-	err := row.Scan(&doc.ID, &doc.Name, &doc.FilePath, &doc.DocType,
+	err := row.Scan(&doc.ID, &doc.Name, &doc.FilePath, &doc.StoragePath, &doc.DocType,
 		&doc.ContentType, &doc.Status, &doc.Error, &doc.CreatedAt, &doc.UpdatedAt)
 
 	if err == sql.ErrNoRows {
@@ -480,7 +593,7 @@ func listDocumentSQL(q DocumentQuery) (string, []interface{}, error) {
 		return "", nil, err
 	}
 
-	query := `SELECT id, name, file_path, doc_type, content_type, status, error, created_at, updated_at
+	query := `SELECT id, name, file_path, storage_path, doc_type, content_type, status, error, created_at, updated_at
 		FROM documents` + where + ` ORDER BY created_at DESC, id DESC`
 	if q.Limit > 0 {
 		query += ` LIMIT ? OFFSET ?`
@@ -510,7 +623,7 @@ func (s *SQLiteStorage) ListDocuments(query DocumentQuery) ([]Document, error) {
 	var docs []Document
 	for rows.Next() {
 		var doc Document
-		err := rows.Scan(&doc.ID, &doc.Name, &doc.FilePath, &doc.DocType,
+		err := rows.Scan(&doc.ID, &doc.Name, &doc.FilePath, &doc.StoragePath, &doc.DocType,
 			&doc.ContentType, &doc.Status, &doc.Error, &doc.CreatedAt, &doc.UpdatedAt)
 		if err != nil {
 			continue
@@ -543,6 +656,40 @@ func (s *SQLiteStorage) CountDocuments(query DocumentQuery) (int, error) {
 // returning the number of chunks that were removed.
 func (s *SQLiteStorage) DeleteDocument(id string) (int64, error) {
 	return s.sendWriteOpCount(opDeleteDocument, id)
+}
+
+// CountChunks returns the number of stored chunks.
+//
+// Counting is a one-row aggregate rather than len(GetAllChunks()) on purpose:
+// GetAllChunks carries every embedding blob, so a caller that only wants a
+// number would pay tens of megabytes for it.
+func (s *SQLiteStorage) CountChunks() (int, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM chunks`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count chunks: %w", err)
+	}
+	return n, nil
+}
+
+// CountChunksByDocument returns how many chunks a document is split into.
+func (s *SQLiteStorage) CountChunksByDocument(docID string) (int, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM chunks WHERE document_id = ?`, docID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count chunks of %s: %w", docID, err)
+	}
+	return n, nil
+}
+
+// AvgChunkTextLength returns the mean chunk length in bytes, 0 when empty.
+func (s *SQLiteStorage) AvgChunkTextLength() (float64, error) {
+	var avg sql.NullFloat64
+	if err := s.db.QueryRow(`SELECT AVG(LENGTH(text)) FROM chunks`).Scan(&avg); err != nil {
+		return 0, fmt.Errorf("average chunk length: %w", err)
+	}
+	if !avg.Valid {
+		return 0, nil
+	}
+	return avg.Float64, nil
 }
 
 // deleteDocumentCascade removes a document and all of its chunks in a single
@@ -690,7 +837,7 @@ func (s *SQLiteStorage) CreateChunks(chunks []Chunk) error {
 
 // chunkSelect is the column list shared by the chunk queries that feed
 // retrieval. All of them join documents (see chunkFrom).
-const chunkSelect = `SELECT c.id, c.document_id, c.text, c.chunk_index, c.embedding, c.created_at`
+const chunkSelect = `SELECT c.id, c.document_id, c.text, c.chunk_index, c.page, c.section, c.embedding, c.created_at`
 
 // chunkFrom joins chunks to documents so chunks whose document has been
 // deleted are never returned. Retrieval feeds these rows straight to users, so
@@ -704,7 +851,7 @@ func (s *SQLiteStorage) GetChunkByIndex(docID string, index int) (*Chunk, error)
 
 	var chunk Chunk
 	var emb []byte
-	err := row.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &emb, &chunk.CreatedAt)
+	err := row.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &chunk.Page, &chunk.Section, &emb, &chunk.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -730,7 +877,7 @@ func (s *SQLiteStorage) GetChunksByDocument(docID string) ([]Chunk, error) {
 	for rows.Next() {
 		var chunk Chunk
 		var emb []byte
-		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &emb, &chunk.CreatedAt)
+		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &chunk.Page, &chunk.Section, &emb, &chunk.CreatedAt)
 		if err != nil {
 			continue
 		}
@@ -755,7 +902,7 @@ func (s *SQLiteStorage) GetAllChunks() ([]Chunk, error) {
 	for rows.Next() {
 		var chunk Chunk
 		var emb []byte
-		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &emb, &chunk.CreatedAt)
+		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &chunk.Page, &chunk.Section, &emb, &chunk.CreatedAt)
 		if err != nil {
 			continue
 		}
@@ -783,7 +930,7 @@ func (s *SQLiteStorage) SearchByKeyword(query string, limit int) ([]Chunk, error
 	for rows.Next() {
 		var chunk Chunk
 		var emb []byte
-		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &emb, &chunk.CreatedAt)
+		err := rows.Scan(&chunk.ID, &chunk.DocumentID, &chunk.Text, &chunk.Index, &chunk.Page, &chunk.Section, &emb, &chunk.CreatedAt)
 		if err != nil {
 			continue
 		}
