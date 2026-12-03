@@ -265,3 +265,50 @@ func TestOpenKeepsPlainDocumentNames(t *testing.T) {
 		t.Fatalf("custom title must survive, got %q", got.Name)
 	}
 }
+
+// A vector must survive the storage round trip unchanged.
+//
+// This is the test that was missing for months: the encoder wrote uint32(f)
+// instead of math.Float32bits(f), so every component in (-1, 1) - every
+// component of a normalised embedding - was stored as 0 and read back as 0.
+// Nothing failed: retrieval simply scored everything 0 against 0 and the vector
+// half of hybrid search returned nothing, silently, for every document.
+func TestEmbeddingRoundTripsExactly(t *testing.T) {
+	s := openTestStorage(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	createTestDocument(t, s, "doc-1", "a.pdf", "/tmp/a.pdf", "pdf", "indexed")
+
+	// Values that a normalised embedding actually contains: all magnitudes
+	// below 1, mixed signs, plus a tiny and a large one for good measure.
+	want := []float32{0.0070472364, -0.013067346, 0.028303072, 0.5, -0.999, 1e-7, 1.5}
+	if err := s.CreateChunks([]Chunk{{ID: "c1", DocumentID: "doc-1", Text: "t", Index: 0, Embedding: want}}); err != nil {
+		t.Fatalf("create chunk: %v", err)
+	}
+
+	got, err := s.GetChunksByDocument("doc-1")
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read chunks: %v (%d)", err, len(got))
+	}
+	if len(got[0].Embedding) != len(want) {
+		t.Fatalf("dimension = %d, want %d", len(got[0].Embedding), len(want))
+	}
+	for i := range want {
+		if got[0].Embedding[i] != want[i] {
+			t.Fatalf("component %d = %v, want %v (vectors are being zeroed on write)",
+				i, got[0].Embedding[i], want[i])
+		}
+	}
+
+	// And the same through the single-chunk path.
+	if err := s.CreateChunk(&Chunk{ID: "c2", DocumentID: "doc-1", Text: "t2", Index: 1, Embedding: want}); err != nil {
+		t.Fatalf("create single chunk: %v", err)
+	}
+	single, err := s.GetChunkByIndex("doc-1", 1)
+	if err != nil || single == nil {
+		t.Fatalf("get chunk: %v", err)
+	}
+	if single.Embedding[0] != want[0] {
+		t.Fatalf("single-chunk path zeroed the vector: %v", single.Embedding[0])
+	}
+}

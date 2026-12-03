@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1061,7 +1062,10 @@ func (s *SQLiteStorage) DeleteWikiEntry(id string) error {
 func float32sToBytes(v []float32) []byte {
 	buf := make([]byte, len(v)*4)
 	for i, f := range v {
-		binary.LittleEndian.PutUint32(buf[i*4:], uint32(f))
+		// Float32bits, not uint32(f): the latter converts the *value* to an
+		// integer, so every component in (-1, 1) - that is, every component of
+		// a normalised embedding - was silently stored as 0.
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(f))
 	}
 	return buf
 }
@@ -1073,7 +1077,9 @@ func bytesToFloat32s(b []byte) []float32 {
 	n := len(b) / 4
 	v := make([]float32, n)
 	for i := 0; i < n; i++ {
-		v[i] = float32(binary.LittleEndian.Uint32(b[i*4:]))
+		// Float32frombits, not float32(bits): the latter turns an integer bit
+		// pattern into a value, which yielded denormal zeros on read as well.
+		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
 	}
 	return v
 }
